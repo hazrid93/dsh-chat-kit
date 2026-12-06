@@ -100,3 +100,32 @@ test('a finished mirror with no answer renders No reply instead of empty Result'
   assert.match(html, /<h2>No reply<\/h2>/);
   assert.doesNotMatch(html, /<h2>Result<\/h2>/);
 });
+
+test('collapsible header omits redundant chrome while execution plan handoff, tokens stat, and filters render cleanly', async () => {
+  const oid = await openMirror({
+    chatId: 'orch',
+    question: 'run orchestrator',
+    meta: { model: 'agy-harness-orchestrator-neon', agyModel: 'gemini-pro-orchestrator-neon', executor: 'Gemini 4 Hydrogen (XHigh)', phase: 'planner' },
+  });
+  recordMirrorEvent(oid, { type: 'plan', callId: 'p1', hint: 'Planner → Gemini 4 Hydrogen (XHigh)', text: 'Step 1: check status', durationMs: 1000 });
+  recordMirrorEvent(oid, { type: 'tool_start', tool: 'run_command', callId: 't1', phase: 'executor', args: { CommandLine: 'uname -a' } });
+  recordMirrorEvent(oid, { type: 'tool_result', callId: 't1', status: 'ok', result: 'Linux' });
+  recordMirrorEvent(oid, { type: 'usage', usage: { input_tokens: 12000, output_tokens: 400, total_tokens: 12400 } });
+  await finishMirror(oid, { answer: 'Done' });
+
+  const res = await fetch(`${base}/chat/mirror/${oid}`);
+  assert.equal(res.status, 200);
+  const html = await res.text();
+  assert.doesNotMatch(html, /<script>/);
+  assert.match(html, /id="header-toggle"/);
+  assert.match(html, /id="header-body"/);
+  assert.doesNotMatch(html, /id="copy-link"/);
+  assert.doesNotMatch(html, /id="model-badge"/);
+  assert.doesNotMatch(html, /Live stream/);
+  assert.doesNotMatch(html, /Orchestrator · Neon →/);
+  assert.match(html, /Execution plan/);
+  assert.match(html, /Step 1: check status/);
+  assert.match(html, /12\.4k/);
+  assert.match(html, />tokens</);
+  assert.match(html, /data-filter="tool"/);
+});

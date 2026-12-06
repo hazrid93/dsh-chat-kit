@@ -78,3 +78,104 @@ test('advisor notes are accepted after finishMirror and Droid hint fields work',
   assert.equal(m.events[1].kind, 'advice');
   assert.equal(m.events[1].trace, 'add tests');
 });
+
+test('meta, usage, plan handoff, thinking alias, args fallback, and detail fallback work and round-trip via DB', async () => {
+  const rowsById = new Map();
+  attachMirrorStore(async (sql, params) => {
+    if (sql.includes('INSERT INTO')) {
+      rowsById.set(params[0], {
+        id: params[0],
+        chat_id: params[1],
+        question: params[2],
+        events: params.length > 3 ? JSON.parse(params[3]) : [],
+        answer: '',
+        done: false,
+        error: false,
+        started_at: new Date(),
+        finished_at: null,
+      });
+      return { rows: [], rowCount: 1 };
+    }
+    if (sql.includes('UPDATE')) {
+      const row = rowsById.get(params[0]);
+      if (row) {
+        row.events = JSON.parse(params[1]);
+        row.answer = params[2];
+        row.done = params[3];
+        row.error = params[4];
+        row.finished_at = params[5];
+      }
+      return { rows: [], rowCount: 1 };
+    }
+    if (sql.includes('SELECT')) {
+      const row = rowsById.get(params[0]);
+      return { rows: row ? [row] : [], rowCount: row ? 1 : 0 };
+    }
+    return { rows: [], rowCount: 0 };
+  });
+
+  try {
+    const id = await openMirror({
+      chatId: 'c6',
+      question: 'orchestrate',
+      meta: { model: 'agy-harness-orchestrator-neon', provider: 'litellm' },
+    });
+    recordMirrorEvent(id, {
+      type: 'meta',
+      agyModel: 'gemini-pro-orchestrator-neon',
+      executor: 'Gemini 4 Hydrogen (XHigh)',
+      phase: 'planner',
+    });
+    recordMirrorEvent(id, { type: 'thinking', content: 'planning step', phase: 'planner' });
+    recordMirrorEvent(id, {
+      type: 'plan',
+      callId: 'p1',
+      hint: 'Planner → Gemini 4 Hydrogen (XHigh)',
+      text: '1. Run command',
+      durationMs: 1200,
+    });
+    recordMirrorEvent(id, {
+      type: 'tool_start',
+      tool: 'run_command',
+      callId: 'r1',
+      phase: 'executor',
+      args: { CommandLine: 'echo ok', unused: undefined },
+    });
+    recordMirrorEvent(id, {
+      type: 'tool_result',
+      callId: 'r1',
+      status: 'ok',
+      detail: 'ok\n',
+    });
+    recordMirrorEvent(id, {
+      type: 'usage',
+      usage: { input_tokens: 1000, output_tokens: 200, thinking_tokens: 50, total_tokens: 1200 },
+      numTurns: 1,
+    });
+    await finishMirror(id, { answer: 'all good' });
+
+    const liveSnap = await getMirror(id);
+    assert.equal(liveSnap.meta.agyModel, 'gemini-pro-orchestrator-neon');
+    assert.equal(liveSnap.meta.executor, 'Gemini 4 Hydrogen (XHigh)');
+    assert.equal(liveSnap.meta.usage.totalTokens, 1200);
+    assert.deepEqual(liveSnap.events.map((e) => e.kind), ['reasoning', 'plan', 'tool']);
+    assert.equal(liveSnap.events[2].tool, 'bash');
+    assert.match(liveSnap.events[2].request, /echo ok/);
+    assert.doesNotMatch(liveSnap.events[2].request, /unused/);
+    assert.equal(liveSnap.events[2].response, 'ok\n');
+
+    // Verify DB JSONB carries __meta__ and DB read restores meta cleanly without leaking __meta__ into events.
+    const storedRow = rowsById.get(id);
+    assert.ok(storedRow.events.some((e) => e.kind === '__meta__'));
+    // Simulate reading from DB for a fresh mirror ID row copy.
+    const dbOnlyId = 'abcdef1234567890abcdef12';
+    rowsById.set(dbOnlyId, { ...storedRow, id: dbOnlyId });
+    const dbSnap = await getMirror(dbOnlyId);
+    assert.equal(dbSnap.meta.agyModel, 'gemini-pro-orchestrator-neon');
+    assert.equal(dbSnap.meta.usage.totalTokens, 1200);
+    assert.ok(dbSnap.events.every((e) => e.kind !== '__meta__'));
+    assert.deepEqual(dbSnap.events.map((e) => e.kind), ['reasoning', 'plan', 'tool']);
+  } finally {
+    attachMirrorStore(null);
+  }
+});

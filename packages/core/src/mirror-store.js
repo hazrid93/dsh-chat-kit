@@ -21,11 +21,71 @@ const STALE_MS = 65 * 60 * 1000;
 const DEFAULT_TABLE = 'request_mirrors';
 const SAFE_TABLE = /^[A-Za-z_][A-Za-z0-9_]{0,62}$/;
 const BOOT_SWEEP_NOTE = 'Interrupted when the bot restarted before this request finished.';
+const META_KIND = '__meta__';
 
 function clip(text, limit = MAX_TRACE_CHARS) {
   const value = String(text ?? '');
   if (value.length <= limit) return value;
   return `${value.slice(0, limit)}\n…[${value.length - limit} more characters cut]`;
+}
+
+function cleanMetaText(value, limit = 120) {
+  const text = redact(String(value ?? '').replace(/\s+/g, ' ').trim());
+  return text.length > limit ? `${text.slice(0, limit - 1)}…` : text;
+}
+
+function sanitizeUsage(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const pick = (...keys) => {
+    for (const k of keys) {
+      if (raw[k] !== undefined && raw[k] !== null && Number.isFinite(Number(raw[k]))) {
+        return Math.max(0, Math.round(Number(raw[k])));
+      }
+    }
+    return undefined;
+  };
+  const out = {};
+  const inputTokens = pick('inputTokens', 'input_tokens');
+  const outputTokens = pick('outputTokens', 'output_tokens');
+  const thinkingTokens = pick('thinkingTokens', 'thinking_tokens');
+  const cacheReadTokens = pick('cacheReadTokens', 'cache_read_tokens');
+  const totalTokens = pick('totalTokens', 'total_tokens');
+  const numTurns = pick('numTurns', 'num_turns');
+  if (inputTokens !== undefined) out.inputTokens = inputTokens;
+  if (outputTokens !== undefined) out.outputTokens = outputTokens;
+  if (thinkingTokens !== undefined) out.thinkingTokens = thinkingTokens;
+  if (cacheReadTokens !== undefined) out.cacheReadTokens = cacheReadTokens;
+  if (totalTokens !== undefined) out.totalTokens = totalTokens;
+  else if (inputTokens !== undefined || outputTokens !== undefined) {
+    out.totalTokens = (inputTokens ?? 0) + (outputTokens ?? 0);
+  }
+  if (numTurns !== undefined) out.numTurns = numTurns;
+  return Object.keys(out).length ? out : null;
+}
+
+function mergeMeta(current, patch) {
+  if (!patch || typeof patch !== 'object') return current;
+  const next = current ? { ...current } : {};
+  for (const key of ['model', 'agyModel', 'provider', 'executor', 'phase']) {
+    if (patch[key] !== undefined && patch[key] !== null && String(patch[key]).trim()) {
+      next[key] = cleanMetaText(patch[key]);
+    }
+  }
+  if (patch.usage) {
+    const cleanUsage = sanitizeUsage(patch.usage);
+    if (cleanUsage) {
+      next.usage = { ...(next.usage || {}), ...cleanUsage };
+    }
+  }
+  return Object.keys(next).length ? next : current;
+}
+
+function cloneMeta(meta) {
+  if (!meta || typeof meta !== 'object') return null;
+  return {
+    ...meta,
+    ...(meta.usage ? { usage: { ...meta.usage } } : {}),
+  };
 }
 
 /** id -> entry while live (and retained in memory until TTL/eviction). */
@@ -63,12 +123,28 @@ const SAFE_TOOL = /^[A-Za-z0-9_.:-]{1,60}$/;
 
 const DISPLAY_NAMES = {
   ollama_web_search: 'web_search',
+  search_web: 'web_search',
   web_fetch_all: 'web_fetch',
   web_fetch: 'web_fetch',
+  read_url_content: 'web_fetch',
   write_website_file: 'write_file',
+  write_to_file: 'write_file',
   edit_website_file: 'edit_file',
+  replace_file_content: 'edit_file',
+  multi_replace_file_content: 'edit_file',
   read_website_file: 'read_file',
+  view_file: 'read_file',
   list_website_files: 'list_files',
+  list_dir: 'list_files',
+  grep_search: 'grep_search',
+  find_by_name: 'find_files',
+  run_command: 'bash',
+  invoke_subagent: 'subagent',
+  call_mcp_tool: 'mcp_tool',
+  generate_image: 'generate_image',
+  create_website: 'create_website',
+  export_slides_pdf: 'export_slides_pdf',
+  review_website: 'review_website',
   conversation_recall: 'recall_conversation',
   research_recall: 'recall_research',
   job: 'job',
@@ -91,11 +167,27 @@ function hintFrom(args) {
   if (!args || typeof args !== 'object') return '';
   const first = Array.isArray(args.urls) ? args.urls[0] : Array.isArray(args.queries) ? args.queries[0] : '';
   const candidate = [
-    args.query, args.url, first, args.title, args.prompt, args.project_name, args.name,
-    args.summary, args.description, args.skill, args.pattern,
+    args.query, args.Query, args.url, args.Url, first, args.CommandLine, args.command,
+    args.title, args.prompt, args.Prompt, args.Role, args.project_name, args.name,
+    args.TargetFile, args.AbsolutePath, args.Path, args.path, args.file_path, args.filename,
+    args.SearchPath, args.DirectoryPath, args.summary, args.description, args.skill, args.pattern,
   ].find((value) => typeof value === 'string' && value.trim());
   if (!candidate) return '';
   return scrub(candidate);
+}
+
+function serializeArgs(args) {
+  if (!args || typeof args !== 'object') return '';
+  const filtered = {};
+  for (const [k, v] of Object.entries(args)) {
+    if (v !== undefined && v !== null && v !== '') filtered[k] = v;
+  }
+  if (Object.keys(filtered).length === 0) return '';
+  try {
+    return JSON.stringify(filtered, null, 2);
+  } catch {
+    return '';
+  }
 }
 
 async function flush(id, pending) {
@@ -106,6 +198,9 @@ async function flush(id, pending) {
   }
   const entry = pending ?? live.get(id);
   if (!entry || !db()) return;
+  const storedEvents = entry.meta
+    ? [...entry.events, { kind: META_KIND, status: 'ok', meta: entry.meta }]
+    : entry.events;
   try {
     await db()(
       `UPDATE ${tableName}
@@ -113,7 +208,7 @@ async function flush(id, pending) {
         WHERE id = $1`,
       [
         entry.id,
-        JSON.stringify(entry.events),
+        JSON.stringify(storedEvents),
         entry.answer,
         entry.done,
         entry.error,
@@ -166,9 +261,10 @@ function scheduleFlush(id) {
 }
 
 /** Open a mirror for one request. Returns the 24-hex id used in the public URL. */
-export async function openMirror({ chatId, question }) {
+export async function openMirror({ chatId, question, meta = null }) {
   prune();
   const id = randomBytes(12).toString('hex');
+  const initialMeta = meta && typeof meta === 'object' ? mergeMeta(null, meta) : null;
   const entry = {
     id,
     chatId: chatId ? String(chatId) : null,
@@ -176,6 +272,7 @@ export async function openMirror({ chatId, question }) {
     startedAt: Date.now(),
     finishedAt: null,
     events: [],
+    meta: initialMeta,
     answer: '',
     done: false,
     error: false,
@@ -183,11 +280,20 @@ export async function openMirror({ chatId, question }) {
 
   if (db()) {
     try {
-      await db()(
-        `INSERT INTO ${tableName} (id, chat_id, question, expires_at)
-         VALUES ($1, $2, $3, NOW() + INTERVAL '6 hours')`,
-        [id, entry.chatId, entry.question]
-      );
+      if (initialMeta) {
+        const storedEvents = [{ kind: META_KIND, status: 'ok', meta: initialMeta }];
+        await db()(
+          `INSERT INTO ${tableName} (id, chat_id, question, events, expires_at)
+           VALUES ($1, $2, $3, $4::jsonb, NOW() + INTERVAL '6 hours')`,
+          [id, entry.chatId, entry.question, JSON.stringify(storedEvents)]
+        );
+      } else {
+        await db()(
+          `INSERT INTO ${tableName} (id, chat_id, question, expires_at)
+           VALUES ($1, $2, $3, NOW() + INTERVAL '6 hours')`,
+          [id, entry.chatId, entry.question]
+        );
+      }
     } catch (error) {
       console.error('[Mirror] insert failed:', error.message);
     }
@@ -201,9 +307,12 @@ export async function openMirror({ chatId, question }) {
  * Record one sanitized event onto a mirror.
  *
  * Accepted shapes:
- *  - { type: 'reasoning', text, child }
- *  - { type: 'tool_start' | 'tool/call', tool, callId, args, arguments, child }
- *  - { type: 'tool_result', tool, callId, status, durationMs, result, child }
+ *  - { type: 'meta', model, agyModel, provider, executor, phase }
+ *  - { type: 'usage', phase, usage, numTurns }
+ *  - { type: 'plan', callId, phase, hint, text, durationMs }
+ *  - { type: 'reasoning' | 'thinking', text, content, child, phase }
+ *  - { type: 'tool_start' | 'tool/call', tool, callId, args, arguments, child, phase }
+ *  - { type: 'tool_result', tool, callId, status, durationMs, result, detail, child, phase }
  *  - { type: 'job_start' | 'job_finish', jobId, command, description, status, result }
  *  - { type: 'subagent_start' | 'subagent_finish', childSessionId, status, result }
  *  - { type: 'step_finish' }
@@ -213,10 +322,45 @@ export function recordMirrorEvent(id, event) {
   const entry = live.get(id);
   if (!entry || !event) return;
   if (entry.done && event.type !== 'advice' && event.type !== 'followup') return;
-  if (entry.events.length >= MAX_EVENTS) return;
 
   const at = Date.now();
   let changed = false;
+
+  if (event.type === 'meta') {
+    const nextMeta = mergeMeta(entry.meta, event);
+    if (nextMeta !== entry.meta) {
+      entry.meta = nextMeta;
+      changed = true;
+    }
+    if (changed) {
+      notify(id);
+      scheduleFlush(id);
+    }
+    return;
+  }
+
+  if (event.type === 'usage') {
+    const rawUsage = event.usage && typeof event.usage === 'object' ? event.usage : event;
+    const patch = {
+      ...(event.phase !== undefined ? { phase: event.phase } : {}),
+      usage: {
+        ...rawUsage,
+        ...(event.numTurns !== undefined ? { numTurns: event.numTurns } : {}),
+      },
+    };
+    const nextMeta = mergeMeta(entry.meta, patch);
+    if (nextMeta !== entry.meta) {
+      entry.meta = nextMeta;
+      changed = true;
+    }
+    if (changed) {
+      notify(id);
+      scheduleFlush(id);
+    }
+    return;
+  }
+
+  if (entry.events.length >= MAX_EVENTS) return;
 
   if (event.type === 'advice') {
     const text = clip(redact(String(event.text ?? '').trim()));
@@ -226,6 +370,7 @@ export function recordMirrorEvent(id, event) {
       kind: 'advice',
       child: Boolean(event.child),
       tool: '',
+      phase: event.phase ? cleanMetaText(event.phase, 32) : '',
       callId: event.id ?? null,
       hint: String(event.severity ?? 'nit'),
       status: 'ok',
@@ -243,6 +388,7 @@ export function recordMirrorEvent(id, event) {
       kind: 'followup',
       child: Boolean(event.child),
       tool: '',
+      phase: event.phase ? cleanMetaText(event.phase, 32) : '',
       callId: null,
       hint: '',
       status: 'ok',
@@ -253,12 +399,31 @@ export function recordMirrorEvent(id, event) {
       response: '',
     });
     changed = true;
+  } else if (event.type === 'plan') {
+    const text = clip(redact(String(event.text ?? '').trim()));
+    entry.events.push({
+      kind: 'plan',
+      child: Boolean(event.child),
+      tool: 'exit_plan_mode',
+      phase: event.phase ? cleanMetaText(event.phase, 32) : 'planner',
+      callId: event.callId ?? null,
+      hint: cleanMetaText(event.hint || 'Planner → Executor', MAX_HINT_CHARS),
+      status: 'ok',
+      at,
+      durationMs: Number.isFinite(event.durationMs) ? event.durationMs : null,
+      trace: text,
+      request: '',
+      response: '',
+    });
+    entry.meta = mergeMeta(entry.meta, { phase: 'executor' });
+    changed = true;
   } else if (event.type === 'job_start' || event.type === 'job_finish') {
     if (event.type === 'job_start') {
       entry.events.push({
         kind: 'tool',
         tool: 'job',
         child: Boolean(event.child),
+        phase: event.phase ? cleanMetaText(event.phase, 32) : '',
         callId: event.jobId ?? null,
         hint: scrub(String(event.description ?? event.command ?? '')).slice(0, 60),
         status: 'running',
@@ -297,6 +462,7 @@ export function recordMirrorEvent(id, event) {
         kind: 'tool',
         tool: 'subagent',
         child: false,
+        phase: event.phase ? cleanMetaText(event.phase, 32) : '',
         callId: null,
         hint: 'child agent started',
         status: 'running',
@@ -318,13 +484,14 @@ export function recordMirrorEvent(id, event) {
         break;
       }
     }
-  } else if (event.type === 'reasoning') {
-    const text = clip(redact(String(event.text ?? '').trim()));
+  } else if (event.type === 'reasoning' || event.type === 'thinking') {
+    const text = clip(redact(String(event.text ?? event.content ?? '').trim()));
     if (!text) return;
     entry.events.push({
       kind: 'reasoning',
       child: Boolean(event.child),
       tool: '',
+      phase: event.phase ? cleanMetaText(event.phase, 32) : '',
       hint: '',
       status: 'ok',
       at,
@@ -335,28 +502,37 @@ export function recordMirrorEvent(id, event) {
   } else if (event.type === 'tool_start' || event.type === 'tool/call') {
     const tool = String(event.tool ?? event.name ?? '').trim();
     if (!SAFE_TOOL.test(tool)) return;
+    const rawRequest =
+      typeof event.arguments === 'string' && event.arguments.trim()
+        ? event.arguments
+        : serializeArgs(event.args);
     entry.events.push({
       kind: 'tool',
       tool: displayName(tool),
       child: Boolean(event.child),
+      phase: event.phase ? cleanMetaText(event.phase, 32) : '',
       callId: event.callId ?? null,
       hint: hintFrom(event.args),
       status: 'running',
       at,
       durationMs: null,
-      request: clip(redact(String(event.arguments ?? ''))),
+      request: clip(redact(rawRequest)),
       response: '',
     });
     changed = true;
   } else if (event.type === 'tool_result') {
     const tool = String(event.tool ?? '').trim();
+    const rawResult = event.result !== undefined ? event.result : event.detail;
     for (let i = entry.events.length - 1; i >= 0; i -= 1) {
       const row = entry.events[i];
       const matches = event.callId ? row.callId === event.callId : !tool || row.tool === displayName(tool);
       if (row.kind === 'tool' && row.status === 'running' && matches) {
         row.status = event.status === 'error' ? 'error' : 'ok';
         row.durationMs = Number.isFinite(event.durationMs) ? event.durationMs : at - row.at;
-        if (event.result !== undefined) row.response = clip(redact(String(event.result)));
+        if (rawResult !== undefined) {
+          const text = typeof rawResult === 'string' ? rawResult : JSON.stringify(rawResult);
+          row.response = clip(redact(text));
+        }
         changed = true;
         break;
       }
@@ -411,7 +587,16 @@ export async function getMirror(id) {
     const row = rows[0];
     if (!row) return null;
     const startedAt = new Date(row.started_at).getTime();
-    let events = Array.isArray(row.events) ? row.events : [];
+    const rawEvents = Array.isArray(row.events) ? row.events : [];
+    let meta = null;
+    let events = [];
+    for (const e of rawEvents) {
+      if (e && e.kind === META_KIND && e.meta && typeof e.meta === 'object') {
+        meta = e.meta;
+      } else {
+        events.push(e);
+      }
+    }
     let done = row.done;
     let error = row.error;
     let finishedAt = row.finished_at ? new Date(row.finished_at).getTime() : null;
@@ -431,6 +616,7 @@ export async function getMirror(id) {
       startedAt,
       finishedAt,
       events,
+      meta,
       answer: row.answer,
       done,
       error,
@@ -447,10 +633,11 @@ function shape(entry) {
     question: entry.question,
     startedAt: entry.startedAt,
     finishedAt: entry.finishedAt,
-    events: entry.events.map(({ kind, tool, child, hint, status, at, durationMs, trace, request, response }) => ({
+    events: entry.events.map(({ kind, tool, child, phase, hint, status, at, durationMs, trace, request, response }) => ({
       kind,
       tool,
       child: Boolean(child),
+      phase: phase ?? '',
       hint,
       status,
       at,
@@ -459,6 +646,7 @@ function shape(entry) {
       request: request ?? '',
       response: response ?? '',
     })),
+    meta: cloneMeta(entry.meta),
     answer: entry.answer,
     done: entry.done,
     error: entry.error,
